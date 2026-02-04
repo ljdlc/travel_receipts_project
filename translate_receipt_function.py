@@ -2,7 +2,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import azure.functions as func
 import requests
@@ -14,11 +14,23 @@ TRANSLATOR_ENDPOINT = os.environ.get(
 )
 TRANSLATOR_KEY = os.environ["TRANSLATOR_KEY"]
 TRANSLATOR_REGION = os.environ["TRANSLATOR_REGION"]
-TRANSLATE_TO = os.environ.get("TRANSLATE_TO", "en")
+TRANSLATE_TO = os.environ.get("TRANATE_TO", None) or os.environ.get("TRANSLATE_TO", "en")
 TRANSLATED_CONTAINER = os.environ.get("TRANSLATED_CONTAINER", "translated")
 
 
-def translate_texts(texts: List[str], to_lang: str = "en", from_lang: Optional[str] = None) -> List[str]:
+# ----------------------------
+# Translator helpers
+# ----------------------------
+def translate_texts(
+    texts: List[str],
+    to_lang: str = "en",
+    from_lang: Optional[str] = None,
+) -> List[str]:
+    # Avoid pointless calls
+    safe_texts = [t if t is not None else "" for t in texts]
+    if not any(t.strip() for t in safe_texts):
+        return ["" for _ in safe_texts]
+
     url = f"{TRANSLATOR_ENDPOINT.rstrip('/')}/translate"
     params = {"api-version": "3.0", "to": to_lang}
     if from_lang:
@@ -29,13 +41,13 @@ def translate_texts(texts: List[str], to_lang: str = "en", from_lang: Optional[s
         "Ocp-Apim-Subscription-Region": TRANSLATOR_REGION,
         "Content-Type": "application/json",
     }
-    body = [{"text": t or ""} for t in texts]
+    body = [{"text": t} for t in safe_texts]
 
     resp = requests.post(url, params=params, headers=headers, json=body, timeout=30)
     resp.raise_for_status()
     data = resp.json()
 
-    out = []
+    out: List[str] = []
     for item in data:
         translations = item.get("translations") or []
         out.append(translations[0].get("text", "") if translations else "")
@@ -46,7 +58,10 @@ def chunk_text(text: str, max_chars: int = 4000) -> List[str]:
     if not text:
         return [""]
 
-    chunks, buf, buf_len = [], [], 0
+    chunks: List[str] = []
+    buf: List[str] = []
+    buf_len = 0
+
     for line in text.splitlines(keepends=True):
         if buf_len + len(line) > max_chars and buf:
             chunks.append("".join(buf))
@@ -58,6 +73,7 @@ def chunk_text(text: str, max_chars: int = 4000) -> List[str]:
 
     if buf:
         chunks.append("".join(buf))
+
     return chunks
 
 
@@ -67,18 +83,220 @@ def translate_long_text(text: str) -> str:
     return "".join(translated_parts)
 
 
+# ----------------------------
+# DI JSON parsing helpers
+# ----------------------------
+def safe_get(d: Any, path: List[Any], default=None):
+    cur = d
+    for key in path:
+        if isinstance(key, int):
+            if not isinstance(cur, list) or key >= len(cur):
+                return default
+            cur = cur[key]
+        else:
+            if not isinstance(cur, dict) or key not in cur:
+                return default
+            cur = cur[key]
+    return cur
+
+
+def get_doc_fields(di_json: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    docs = di_json.get("documents")
+    if not isinstance(docs, list) or not docs:
+        return None
+    doc0 = docs[0]
+    if not isinstance(doc0, dict):
+        return None
+    fields = doc0.get("fields")
+    return fields if isinstance(fields, dict) else None
+
+
+def get_string_field(fields: Dict[str, Any], name: str) -> Optional[str]:
+    f = fields.get(name)
+    if not isinstance(f, dict):
+        return None
+    return f.get("value_string") or f.get("content")
+
+
+def get_date_field(fields: Dict[str, Any], name: str) -> Optional[str]:
+    f = fields.get(name)
+    if not isinstance(f, dict):
+        return None
+    return f.get("value_date") or f.get("content")
+
+
+def get_currency_amount(fields: Dict[str, Any], name: str) -> Optional[float]:
+    f = fields.get(name)
+    if not isinstance(f, dict):
+        return None
+    amt = safe_get(f, ["value_currency", "amount"])
+    return float(amt) if isinstance(amt, (int, float)) else None
+
+
+def get_currency_code(fields: Dict[str, Any], name: str) -> Optional[str]:
+    f = fields.get(name)
+    if not isinstance(f, dict):
+        return None
+    code = safe_get(f, ["value_currency", "currency_code"])
+    return str(code) if isinstance(code, str) else None
+
+
+def extract_items(fields: Dict[str, Any]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    items = fields.get("Items")
+    if not isinstance(items, dict):
+        return out
+
+    arr = items.get("value_array")
+    if not isinstance(arr, list):
+        return out
+
+    for entry in arr:
+        if not isinstance(entry, dict):
+            continue
+        obj = entry.get("value_object")
+        if not isinstance(obj, dict):
+            continue
+
+        desc_obj = obj.get("Description")
+        desc = ""
+        if isinstance(desc_obj, dict):
+            desc = desc_obj.get("value_string") or desc_obj.get("content") or ""
+
+        price_amt = safe_get(obj, ["TotalPrice", "value_currency", "amount"])
+        price_code = safe_get(obj, ["TotalPrice", "value_currency", "currency_code"])
+
+        out.append(
+            {
+                "description_original": desc,
+                "total_amount": float(price_amt) if isinstance(price_amt, (int, float)) else None,
+                "currency_code": price_code if isinstance(price_code, str) else None,
+            }
+        )
+    return out
+
+
+def extract_tax_details(fields: Dict[str, Any]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    tax = fields.get("TaxDetails")
+    if not isinstance(tax, dict):
+        return out
+
+    arr = tax.get("value_array")
+    if not isinstance(arr, list):
+        return out
+
+    for entry in arr:
+        if not isinstance(entry, dict):
+            continue
+        obj = entry.get("value_object")
+        if not isinstance(obj, dict):
+            continue
+
+        desc_obj = obj.get("Description")
+        desc = ""
+        if isinstance(desc_obj, dict):
+            desc = desc_obj.get("value_string") or desc_obj.get("content") or ""
+
+        rate_obj = obj.get("Rate")
+        rate = rate_obj.get("value_number") if isinstance(rate_obj, dict) else None
+
+        amt = safe_get(obj, ["Amount", "value_currency", "amount"])
+        code = safe_get(obj, ["Amount", "value_currency", "currency_code"])
+
+        out.append(
+            {
+                "description_original": desc,
+                "rate": float(rate) if isinstance(rate, (int, float)) else None,
+                "amount": float(amt) if isinstance(amt, (int, float)) else None,
+                "currency_code": code if isinstance(code, str) else None,
+            }
+        )
+    return out
+
+
+def build_curated_record(di_json: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    fields = get_doc_fields(di_json)
+    if not fields:
+        return {}, False
+
+    merchant = get_string_field(fields, "MerchantName") or ""
+    txn_date = get_date_field(fields, "TransactionDate")
+    total_amt = get_currency_amount(fields, "Total")
+    subtotal_amt = get_currency_amount(fields, "Subtotal")
+
+    currency_code = (
+        get_currency_code(fields, "Total")
+        or get_currency_code(fields, "Subtotal")
+        or None
+    )
+
+    curated = {
+        "merchant_name_original": merchant,
+        "transaction_date": txn_date,
+        "currency_code": currency_code,
+        "total_amount": total_amt,
+        "subtotal_amount": subtotal_amt,
+        "items": extract_items(fields),
+        "tax_details": extract_tax_details(fields),
+    }
+
+    # Consider it "structured" if we got at least one meaningful field
+    structured_used = bool(merchant.strip() or txn_date or total_amt is not None or curated["items"] or curated["tax_details"])
+    return curated, structured_used
+
+
+def translate_curated_fields(curated: Dict[str, Any], to_lang: str) -> Dict[str, Any]:
+    # Gather strings to translate in a stable order
+    texts: List[str] = []
+    refs: List[Tuple[str, Optional[int], str]] = []  # (section, index, target_field)
+
+    # Merchant
+    texts.append(curated.get("merchant_name_original", ""))
+    refs.append(("root", None, "merchant_name_translated"))
+
+    # Items descriptions
+    items = curated.get("items") if isinstance(curated.get("items"), list) else []
+    for i, it in enumerate(items):
+        desc = it.get("description_original", "") if isinstance(it, dict) else ""
+        texts.append(desc)
+        refs.append(("items", i, "description_translated"))
+
+    # Tax descriptions
+    taxes = curated.get("tax_details") if isinstance(curated.get("tax_details"), list) else []
+    for i, tx in enumerate(taxes):
+        desc = tx.get("description_original", "") if isinstance(tx, dict) else ""
+        texts.append(desc)
+        refs.append(("tax_details", i, "description_translated"))
+
+    translated = translate_texts(texts, to_lang=to_lang)
+
+    # Deep copy via JSON (fine for this payload)
+    out = json.loads(json.dumps(curated))
+
+    for (section, idx, fieldname), t in zip(refs, translated):
+        if section == "root":
+            out[fieldname] = t
+        else:
+            out[section][idx][fieldname] = t
+
+    return out
+
+
+# ----------------------------
+# Registration entrypoint
+# ----------------------------
 def register_phase2(app: func.FunctionApp) -> None:
     """
     Register Phase 2 functions on the provided FunctionApp instance.
     Prevents circular imports by keeping app creation in function_app.py only.
     """
 
-    @app.function_name(name="phase2_translate_sample_receipt")
-    @app.route(route="phase2/translate-sample", methods=["GET"])
-    def phase2_translate_sample_receipt(req: func.HttpRequest) -> func.HttpResponse:
-        logging.info("Phase 2 translate-sample triggered")
+    @app.function_name(name="phase2_translate_sample_receipt_v25")
+    @app.route(route="phase2/translate-sample-v25", methods=["GET"])
+    def phase2_translate_sample_receipt_v25(req: func.HttpRequest) -> func.HttpResponse:
+        logging.info("Phase 2.5 translate-sample-v25 triggered")
 
-        
         filename = req.params.get("file", "20251123_231142.jpg.receipt.json")
         sample_path = Path("sample_data") / filename
 
@@ -86,24 +304,44 @@ def register_phase2(app: func.FunctionApp) -> None:
             return func.HttpResponse(f"Sample not found: {sample_path}", status_code=404)
 
         with sample_path.open("r", encoding="utf-8") as f:
-            doc: Dict[str, Any] = json.load(f)
+            di_json: Dict[str, Any] = json.load(f)
 
-        original_content = str(doc.get("content", ""))
-        if not original_content.strip():
-            return func.HttpResponse("No 'content' field found to translate.", status_code=400)
+        curated, structured_used = build_curated_record(di_json)
 
-        translated_content = translate_long_text(original_content)
+        if structured_used:
+            curated_translated = translate_curated_fields(curated, to_lang=TRANSLATE_TO)
+            out_doc = {
+                "source_file": filename,
+                "mode": "structured_then_fallback",
+                "structured_used": True,
+                "curated": curated_translated,
+            }
+        else:
+            # Fallback to translating the big OCR content
+            original_content = str(di_json.get("content", ""))
+            if not original_content.strip():
+                return func.HttpResponse("No 'content' found and no structured fields parsed.", status_code=400)
 
-        out_doc = {
-            "source_file": filename,
-            "model_id": doc.get("model_id"),
-            "content_original": original_content,
-            "content_translated": translated_content,
-        }
+            out_doc = {
+                "source_file": filename,
+                "mode": "structured_then_fallback",
+                "structured_used": False,
+                "content_original": original_content,
+                "content_translated": translate_long_text(original_content),
+            }
 
-        blob_service = BlobServiceClient.from_connection_string(os.environ["AZURITE_BLOB_CONNECTION_STRING"])
-        out_name = filename.replace(".json", f".translated.{TRANSLATE_TO}.json")
-        blob_client = blob_service.get_blob_client(container=TRANSLATED_CONTAINER, blob=out_name)
+        # Upload
+        # NOTE: You used AZURITE_BLOB_CONNECTION_STRING; keeping it consistent.
+        # If you later want to deploy to Azure, you’ll likely switch back to AzureWebJobsStorage.
+        blob_service = BlobServiceClient.from_connection_string(
+            os.environ["AZURITE_BLOB_CONNECTION_STRING"]
+        )
+
+        out_name = filename.replace(".json", f".curated.translated.{TRANSLATE_TO}.json")
+        blob_client = blob_service.get_blob_client(
+            container=TRANSLATED_CONTAINER,
+            blob=out_name,
+        )
 
         blob_client.upload_blob(
             json.dumps(out_doc, ensure_ascii=False, indent=2).encode("utf-8"),
@@ -111,4 +349,7 @@ def register_phase2(app: func.FunctionApp) -> None:
             content_type="application/json",
         )
 
-        return func.HttpResponse(f"Uploaded to {TRANSLATED_CONTAINER}/{out_name}", status_code=200)
+        return func.HttpResponse(
+            f"Uploaded to {TRANSLATED_CONTAINER}/{out_name}",
+            status_code=200,
+        )
