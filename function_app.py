@@ -71,3 +71,7 @@ def receipt_extract_to_json(inblob: func.InputStream):
     )
 
     logging.info(f"Wrote receipt JSON to: {OUTPUT_CONTAINER}/{out_name}")
+
+from translate_receipt_function import register_phase2
+
+register_phase2(app)
