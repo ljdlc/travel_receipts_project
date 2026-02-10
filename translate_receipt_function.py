@@ -14,7 +14,7 @@ TRANSLATOR_ENDPOINT = os.environ.get(
 )
 TRANSLATOR_KEY = os.environ["TRANSLATOR_KEY"]
 TRANSLATOR_REGION = os.environ["TRANSLATOR_REGION"]
-TRANSLATE_TO = os.environ.get("TRANATE_TO", None) or os.environ.get("TRANSLATE_TO", "en")
+TRANSLATE_TO = os.environ.get("TRANSLATE_TO", "en")
 TRANSLATED_CONTAINER = os.environ.get("TRANSLATED_CONTAINER", "translated")
 
 
